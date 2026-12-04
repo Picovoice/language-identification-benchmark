@@ -1,5 +1,6 @@
 import time
 import os
+import sys
 from enum import Enum
 from typing import (
     Any,
@@ -12,8 +13,13 @@ from typing import (
 
 import psutil
 import numpy as np
-import sys
+import re
 import torch
+
+from speechbrain.dataio.encoder import CategoricalEncoder
+from speechbrain.lobes.features import Fbank
+from speechbrain.processing.features import InputNormalization
+from speechbrain.utils.fetching import fetch
 
 from speechbrain.inference.classifiers import EncoderClassifier
 
@@ -30,43 +36,24 @@ class Engines(Enum):
     SPEECHBRAIN_52 = "speechbrain52"
     PV_SPEECHBRAIN = "pv_speechbrain"
 
-def _map_probs_to_bat_languages(
-        labels: Sequence[str],
-        probs: Sequence[float],
-) -> Dict[BatLanguages, float]:
-    result: Dict[BatLanguages, float] = {
-        BatLanguages.DE: 0.0,
-        BatLanguages.EN: 0.0,
-        BatLanguages.ES: 0.0,
-        BatLanguages.FR: 0.0,
-        BatLanguages.IT: 0.0,
-        BatLanguages.JA: 0.0,
-        BatLanguages.KO: 0.0,
-        BatLanguages.PT: 0.0,
-        BatLanguages.UNKNOWN: 0.0,
-    }
-
-    for label, prob in zip(labels, probs):
-        try:
-            lang = BatLanguages.from_str(str(label))
-        except KeyError:
-            lang = BatLanguages.UNKNOWN
-        result[lang] += float(prob)
-
-    return result
-
 
 class Engine(object):
-    def process(self, pcm: Sequence[int]) -> Tuple[Dict[BatLanguages, float], float]:
+    def process(self, pcm: Sequence[int]) -> Tuple[Dict[str, float], float]:
         raise NotImplementedError()
+
+    def extract_features(self, pcm: Sequence[int]) -> Any:
+        return pcm
+
+    def infer(self, features: Any) -> Tuple[Dict[str, float], float]:
+        return self.process(features)
 
     @property
     def size_bytes(self) -> int:
-        raise NotImplementedError
+        raise NotImplementedError()
 
     @property
-    def supported_languages(self) -> Optional[Set[str]]:
-        return None
+    def supported_languages(self) -> Set[str]:
+        raise NotImplementedError()
 
     def __str__(self) -> str:
         raise NotImplementedError()
@@ -91,32 +78,39 @@ class BatEngine(Engine):
         pre_bytes = psutil.Process(os.getpid()).memory_info().rss
 
         self._classifier = pvbat.create(access_key=access_key, device=device, voice_threshold=.02)
+        self._supported_languages = {str(lang) for lang in BatLanguages}
 
         post_bytes = psutil.Process(os.getpid()).memory_info().rss
         self._size_bytes = post_bytes - pre_bytes
 
-    def process(self, pcm: Sequence[int]) -> Tuple[Dict[BatLanguages, float], float]:
+    def process(self, pcm: Sequence[int]) -> Tuple[Dict[str, float], float]:
         start_time = time.perf_counter()
 
-        i = 0
+        count = 0
         result = None
-        for i in range(len(pcm) // self._classifier.frame_length):
-            partial = self._classifier.process(pcm[i * self._classifier.frame_length:(i + 1) * self._classifier.frame_length])
+        for idx in range(len(pcm) // self._classifier.frame_length):
+            frame = pcm[idx * self._classifier.frame_length:(idx + 1) * self._classifier.frame_length]
+            partial = self._classifier.process(frame)
             if result is None:
                 result = partial
                 if result is not None:
-                    i = 1
+                    count = 1
             elif partial is not None:
                 for k, v in partial.items():
                     result[k] += v
-                i += 1
+                count += 1
 
         if result is not None:
-            for k in result.keys():
-                result[k] /= i
+            str_result = {str(k): v / count for k, v in result.items()}
+        else:
+            str_result = {lang: 0.0 for lang in self._supported_languages}
 
         end_time = time.perf_counter()
-        return result, end_time - start_time
+        return str_result, end_time - start_time
+
+    @property
+    def supported_languages(self) -> Set[str]:
+        return self._supported_languages
 
     @property
     def size_bytes(self) -> int:
@@ -149,31 +143,43 @@ class SpeechBrainEngine(Engine):
 
         self._classifier.eval()
 
+        label_encoder = self._classifier.hparams.label_encoder
+        self._labels = [
+            label_encoder.decode_ndim(i).split(":")[0].strip()
+            for i in range(len(label_encoder))
+        ]
+        self._supported_languages = set(self._labels)
+
         post_bytes = psutil.Process(os.getpid()).memory_info().rss
         self._size_bytes = post_bytes - pre_bytes
 
     @property
-    def supported_languages(self) -> Optional[Set[str]]:
-        if self._engine_type is not Engines.SPEECHBRAIN_52:
-            return None
-        label_encoder = self._classifier.hparams.label_encoder
-        return {
-            label_encoder.decode_ndim(i).split(":")[0].strip()
-            for i in range(len(label_encoder))
-        }
+    def supported_languages(self) -> Set[str]:
+        return self._supported_languages
 
-    def process(self, pcm: Sequence[int]) -> Tuple[Dict[BatLanguages, float], float]:
-        start_time = time.perf_counter()
-
+    def extract_features(self, pcm: Sequence[int]) -> torch.Tensor:
         audio = np.array(pcm, dtype=np.single) / 32768.0
-        probs = self._classifier.classify_batch(torch.from_numpy(audio).unsqueeze(0))[0][0]
+        waveform = torch.from_numpy(audio).unsqueeze(0)
+        with torch.no_grad(), torch.inference_mode():
+            wav_lens = torch.tensor([1.0], dtype=torch.float32)
+            feats = self._classifier.mods.compute_features(waveform)
+            feats = self._classifier.mods.mean_var_norm(feats, wav_lens)
+            return feats.contiguous()
 
-        indices = torch.arange(probs.numel(), device=probs.device)
-        labels = self._classifier.hparams.label_encoder.decode_torch(indices)
-        labels = [x.split(":")[0].strip() for x in labels]
+    def infer(self, features: torch.Tensor) -> Tuple[Dict[str, float], float]:
+        start_time = time.perf_counter()
+        with torch.no_grad(), torch.inference_mode():
+            embeddings = self._classifier.mods.embedding_model(features)
+            log_probs = self._classifier.mods.classifier(embeddings)
+            probs = torch.exp(log_probs).squeeze().tolist()
+        result = {label: float(prob) for label, prob in zip(self._labels, probs)}
+        end_time = time.perf_counter()
+        return result, end_time - start_time
 
-        result = _map_probs_to_bat_languages(labels, probs.tolist())
-
+    def process(self, pcm: Sequence[int]) -> Tuple[Dict[str, float], float]:
+        start_time = time.perf_counter()
+        features = self.extract_features(pcm)
+        result, _ = self.infer(features)
         end_time = time.perf_counter()
         return result, end_time - start_time
 
@@ -193,25 +199,38 @@ class PvSpeechBrainEngine(Engine):
             access_key: str = "x",
             device: str = "cpu:1",
     ) -> None:
-        pre_bytes = psutil.Process(os.getpid()).memory_info().rss
 
-        speechbrain_model_folder = os.path.abspath(speechbrain_model_folder)
         picovoice_model_path = os.path.abspath(picovoice_model_path)
 
-        self._classifier = EncoderClassifier.from_hparams(
-            source=speechbrain_model_folder,
-            savedir=speechbrain_model_folder,
-            overrides={"pretrained_path": speechbrain_model_folder},
-            run_opts={"device": "cpu"},
+        source = (
+            os.path.abspath(speechbrain_model_folder)
+            if speechbrain_model_folder is not None
+            else "speechbrain/lang-id-voxlingua107-ecapa"
         )
-        self._classifier.eval()
 
-        label_encoder = self._classifier.hparams.label_encoder
+        hparams_path = str(fetch("hyperparams.yaml", source=source))
+        label_encoder_path = str(fetch("label_encoder.txt", source=source))
+
+        n_mels = 60
+        if os.path.exists(hparams_path):
+            with open(hparams_path, "r") as f:
+                match = re.search(r"^\s*n_mels:\s*(\d+)", f.read(), re.MULTILINE)
+                if match:
+                    n_mels = int(match.group(1))
+
+        self._compute_features = Fbank(n_mels=n_mels)
+        self._mean_var_norm = InputNormalization(norm_type="sentence", std_norm=False)
+
+        label_encoder = CategoricalEncoder()
+        label_encoder.load(label_encoder_path)
         self._num_classes = len(label_encoder)
         self._labels = [
             label_encoder.decode_ndim(i).split(":")[0].strip()
             for i in range(self._num_classes)
         ]
+        self._supported_languages = set(self._labels)
+
+        pre_bytes = psutil.Process(os.getpid()).memory_info().rss
 
         self._binding = picoinference.create(
             access_key=access_key,
@@ -225,38 +244,42 @@ class PvSpeechBrainEngine(Engine):
         self._size_bytes = post_bytes - pre_bytes
 
     @property
-    def supported_languages(self) -> Optional[Set[str]]:
-        return set(self._labels)
+    def supported_languages(self) -> Set[str]:
+        return self._supported_languages
 
-    def process(self, pcm: Sequence[int]) -> Tuple[Dict[BatLanguages, float], float]:
-        start_time = time.perf_counter()
-
+    def extract_features(self, pcm: Sequence[int]) -> Sequence[bytes]:
         audio = np.array(pcm, dtype=np.single) / 32768.0
         waveform = torch.from_numpy(audio).unsqueeze(0)
 
         with torch.no_grad(), torch.inference_mode():
             wav_lens = torch.tensor([1.0], dtype=torch.float32)
-            feats = self._classifier.mods.compute_features(waveform)
-            feats = self._classifier.mods.mean_var_norm(feats, wav_lens)
+            feats = self._compute_features(waveform)
+            feats = self._mean_var_norm(feats, wav_lens)
             feats = feats.contiguous()
 
             inputs = [
                 feats,
                 torch.tensor(feats.size(1)),
             ]
-            output_buffer = bytearray(1 * 1 * self._num_classes * 4)
+            return [x.detach().cpu().numpy().tobytes() for x in inputs]
 
-            self._binding.run(
-                "process",
-                [output_buffer],
-                [x.detach().cpu().numpy().tobytes() for x in inputs],
-            )
+    def infer(self, features: Sequence[bytes]) -> Tuple[Dict[str, float], float]:
+        start_time = time.perf_counter()
 
-            log_probs = torch.frombuffer(output_buffer, dtype=torch.float32)
-            probs = torch.exp(log_probs).tolist()
+        output_buffer = bytearray(1 * 1 * self._num_classes * 4)
+        self._binding.run("process", [output_buffer], features)
 
-        result = _map_probs_to_bat_languages(self._labels, probs)
+        log_probs = np.frombuffer(output_buffer, dtype=np.float32)
+        probs = np.exp(log_probs).tolist()
+        result = {label: float(prob) for label, prob in zip(self._labels, probs)}
 
+        end_time = time.perf_counter()
+        return result, end_time - start_time
+
+    def process(self, pcm: Sequence[int]) -> Tuple[Dict[str, float], float]:
+        start_time = time.perf_counter()
+        features = self.extract_features(pcm)
+        result, _ = self.infer(features)
         end_time = time.perf_counter()
         return result, end_time - start_time
 

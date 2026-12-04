@@ -1,7 +1,7 @@
 import os.path
 from enum import Enum
 from random import Random
-from typing import Optional, Set
+from typing import List, Optional, Set
 
 import numpy as np
 import soundfile
@@ -12,22 +12,26 @@ from pvbat import BatLanguages
 
 class Datasets(Enum):
     VOX_LINGUA_107 = "VoxLingua107"
+    VOX_LINGUA_52 = "VoxLingua52"
 
 
 class Dataset(object):
     def __init__(self, length_sample: Optional[int], seed: Optional[int]) -> None:
         self._length_sample = length_sample
-
         self._r = Random(seed)
 
-    def get(self, language: BatLanguages, index: int) -> NDArray[np.single]:
+    def get(self, language: str, index: int) -> NDArray[np.single]:
         raise NotImplementedError()
 
-    def size(self, language: BatLanguages) -> int:
+    def size(self, language: str) -> int:
         raise NotImplementedError()
 
     @property
-    def sample_rate(self) -> int:
+    def languages(self) -> List[str]:
+        raise NotImplementedError()
+
+    @staticmethod
+    def sample_rate() -> int:
         return 16000
 
     def __str__(self) -> str:
@@ -38,11 +42,12 @@ class Dataset(object):
             cls,
             dataset: Datasets,
             length_sample: Optional[int],
+            languages: Set[str],
             seed: Optional[int] = 666,
-            allowed_languages: Optional[Set[str]] = None,
     ) -> 'Dataset':
         children = {
             Datasets.VOX_LINGUA_107: VoxLingua107Dataset,
+            Datasets.VOX_LINGUA_52: VoxLingua52Dataset,
         }
 
         if dataset not in children:
@@ -50,8 +55,8 @@ class Dataset(object):
 
         return children[dataset](
             length_sample=length_sample,
+            languages=languages,
             seed=seed,
-            allowed_languages=allowed_languages,
         )
 
 
@@ -59,64 +64,134 @@ class VoxLingua107Dataset(Dataset):
     def __init__(
             self,
             length_sample: Optional[int],
+            languages: Set[str],
             seed: Optional[int],
             min_num_samples: int = 2,
-            allowed_languages: Optional[Set[str]] = None,
     ) -> None:
         super().__init__(length_sample=length_sample, seed=seed)
 
-        bat_lang_strs = {str(xx) for xx in BatLanguages}
+        unknown_key = str(BatLanguages.UNKNOWN)
+        root_folder = os.path.join(os.path.dirname(__file__), "audio", "voxlingua107")
+
         paths = dict()
-        for language in BatLanguages:
+        for language in sorted(languages):
             paths[language] = list()
-            if language is BatLanguages.UNKNOWN:
-                folder = os.path.join(os.path.dirname(__file__), "audio", "voxlingua107")
-                for x in sorted(os.listdir(folder)):
-                    if x in bat_lang_strs:
+            if language == unknown_key:
+                for x in sorted(os.listdir(root_folder)):
+                    if x in languages:
                         continue
-                    if allowed_languages is not None and x not in allowed_languages:
-                        continue
-                    language_folder = os.path.join(folder, x)
+                    language_folder = os.path.join(root_folder, x)
                     if os.path.isdir(language_folder):
                         for xx in sorted(os.listdir(language_folder)):
                             paths[language].append(os.path.join(language_folder, xx))
                 if len(paths[language]) < min_num_samples:
                     paths.pop(language)
             else:
-                if allowed_languages is not None and str(language) not in allowed_languages:
-                    paths.pop(language)
-                    continue
-                language_folder = os.path.join(os.path.dirname(__file__), "audio", "voxlingua107", str(language))
-                if os.path.exists(language_folder):
+                language_folder = os.path.join(root_folder, language)
+                if os.path.isdir(language_folder):
                     for x in sorted(os.listdir(language_folder)):
                         paths[language].append(os.path.join(language_folder, x))
                     if len(paths[language]) < min_num_samples:
                         paths.pop(language)
                 else:
                     paths.pop(language)
-        num_samples = min(len(v) for v in paths.values())
+
+        if not paths:
+            raise ValueError(f"No matching language folders found in '{root_folder}'.")
+
         for k in list(paths.keys()):
-            paths[k] = self._r.sample(paths[k], num_samples)
+            paths[k] = self._r.sample(paths[k], min(len(paths[k]), 15))
 
         self._audios = dict()
         for k in paths.keys():
             self._audios[k] = list()
             for p in paths[k]:
                 pcm = soundfile.read(p, dtype='int16')[0]
-                if self._length_sample is not None:
+                if self._length_sample is not None and len(pcm) > self._length_sample:
                     offset = self._r.randint(0, len(pcm) - self._length_sample)
                     self._audios[k].append(pcm[offset:offset + self._length_sample])
                 else:
                     self._audios[k].append(pcm)
 
-    def get(self, language: BatLanguages, index: int) -> NDArray[np.single]:
+    def get(self, language: str, index: int) -> NDArray[np.single]:
         return self._audios[language][index]
 
-    def size(self, language: BatLanguages) -> int:
+    def size(self, language: str) -> int:
         return len(self._audios[language]) if language in self._audios else 0
 
+    @property
+    def languages(self) -> List[str]:
+        return list(self._audios.keys())
+
     def __str__(self) -> str:
-        return f"{self.__class__.__bases__[0].__name__}[{Datasets.VOX_LINGUA_107.value}]"
+        return f"{self.__class__.__bases__[0].__name__}[{Datasets.VOX_LINGUA_107.value}, {len(self._audios)} langs]"
+
+
+class VoxLingua52Dataset(Dataset):
+    def __init__(
+            self,
+            length_sample: Optional[int],
+            languages: Set[str],
+            seed: Optional[int],
+            min_num_samples: int = 2,
+    ) -> None:
+        super().__init__(length_sample=length_sample, seed=seed)
+
+        unknown_key = str(BatLanguages.UNKNOWN)
+        root_folder = ""
+
+        paths = dict()
+        for language in sorted(languages):
+            paths[language] = list()
+            if language == unknown_key:
+                for x in sorted(os.listdir(root_folder)):
+                    if x in languages:
+                        continue
+                    language_folder = os.path.join(root_folder, x)
+                    if os.path.isdir(language_folder):
+                        for xx in sorted(os.listdir(language_folder)):
+                            paths[language].append(os.path.join(language_folder, xx))
+                if len(paths[language]) < min_num_samples:
+                    paths.pop(language)
+            else:
+                language_folder = os.path.join(root_folder, language)
+                if os.path.isdir(language_folder):
+                    for x in sorted(os.listdir(language_folder)):
+                        paths[language].append(os.path.join(language_folder, x))
+                    if len(paths[language]) < min_num_samples:
+                        paths.pop(language)
+                else:
+                    paths.pop(language)
+
+        if not paths:
+            raise ValueError(f"No matching language folders found in '{root_folder}'.")
+
+        for k in list(paths.keys()):
+            paths[k] = self._r.sample(paths[k], min(len(paths[k]), 15))
+
+        self._audios = dict()
+        for k in paths.keys():
+            self._audios[k] = list()
+            for p in paths[k]:
+                pcm = soundfile.read(p, dtype='int16')[0]
+                if self._length_sample is not None and len(pcm) > self._length_sample:
+                    offset = self._r.randint(0, len(pcm) - self._length_sample)
+                    self._audios[k].append(pcm[offset:offset + self._length_sample])
+                else:
+                    self._audios[k].append(pcm)
+
+    def get(self, language: str, index: int) -> NDArray[np.single]:
+        return self._audios[language][index]
+
+    def size(self, language: str) -> int:
+        return len(self._audios[language]) if language in self._audios else 0
+
+    @property
+    def languages(self) -> List[str]:
+        return list(self._audios.keys())
+
+    def __str__(self) -> str:
+        return f"{self.__class__.__bases__[0].__name__}[{Datasets.VOX_LINGUA_52.value}, {len(self._audios)} langs]"
 
 
 __all__ = [

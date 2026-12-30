@@ -1,7 +1,7 @@
 matplotlib
 numpy==2.2.6
 psutil
-pvbat==1.0.1
+pvbat==2.0.0
 soundfile
 speechbrain @ git+https://github.com/speechbrain/speechbrain.git@aca5e41a34b3bcbe532640f2d3d0f6de3fd50ebe
 torch==2.13.0

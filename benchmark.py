@@ -6,9 +6,19 @@ from random import Random
 import torch
 from pvbat import BatLanguages
 
-from dataset import Dataset, Datasets
-from engine import Engine, Engines
-from metric import Metric, Metrics, measure_peak_memory
+from dataset import (
+    Dataset,
+    Datasets
+)
+from engine import (
+    Engine,
+    Engines
+)
+from metric import (
+    Metric,
+    Metrics,
+    measure_peak_memory
+)
 
 RESULTS_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
 

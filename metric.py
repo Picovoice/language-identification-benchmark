@@ -1,7 +1,10 @@
 import threading
 from contextlib import contextmanager
 from enum import Enum
-from typing import Dict, Generator
+from typing import (
+    Dict,
+    Generator
+)
 
 import psutil
 

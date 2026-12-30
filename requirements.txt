@@ -3,7 +3,7 @@ numpy==2.2.6
 psutil
 pvbat==2.0.0
 soundfile
-speechbrain @ git+https://github.com/speechbrain/speechbrain.git@aca5e41a34b3bcbe532640f2d3d0f6de3fd50ebe
+speechbrain==1.1.2
 torch==2.13.0
 torchaudio==2.11.0
 torchcodec==0.11.0

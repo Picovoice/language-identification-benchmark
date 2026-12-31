@@ -1,7 +1,7 @@
 {
-  "accuracy": 0.8503401360544217,
-  "init_size_bytes": 118935552,
-  "proc_size_bytes": 230600704,
-  "process_time": 121.09208507509902,
-  "audio_time": 3101.7898749999977
+  "accuracy": 0.9319727891156463,
+  "init_size_bytes": 118931456,
+  "proc_size_bytes": 444235776,
+  "process_time": 116.78133680217434,
+  "audio_time": 3101.789875000001
 }

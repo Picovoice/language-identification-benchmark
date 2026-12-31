@@ -1,15 +1,11 @@
 import threading
-
 from contextlib import contextmanager
 from enum import Enum
 from typing import (
-    Any,
-    Generator,
-    Sequence,
     Dict,
+    Generator
 )
 
-import numpy as np
 import psutil
 
 
@@ -18,7 +14,7 @@ class Metrics(Enum):
 
 
 class Metric(object):
-    def compute(self, num_positives: int, num_negatives: int) -> float:
+    def compute(self, num_correct: int, num_wrong: int) -> float:
         raise NotImplementedError()
 
     def __str__(self) -> str:
@@ -37,56 +33,53 @@ class Metric(object):
 
 
 class AccuracyMetric(Metric):
-    def compute(self, num_positives: int, num_negatives: int) -> float:
-        return num_positives / (num_negatives + num_positives)
+    def compute(self, num_correct: int, num_wrong: int) -> float:
+        return num_correct / (num_correct + num_wrong)
 
     def __str__(self) -> str:
-        return f"🧪[{Metrics.ACCURACY.value}]"
+        return Metrics.ACCURACY.value
 
 
-def _memory_tree(proc_main):
+def process_memory_bytes() -> int:
+    main_process = psutil.Process()
+
     total = 0
-    proc_list = [proc_main] + proc_main.children(recursive=True)
-    for p in proc_list:
+    for process in [main_process, *main_process.children(recursive=True)]:
         try:
-            total += p.memory_full_info().pss
+            total += process.memory_full_info().pss
         except psutil.NoSuchProcess:
             pass
+
     return total
 
 
 @contextmanager
-def measure_peak_memory(interval: float = 0.005)-> Generator[Dict[str, int], Any, None]:
-    proc_main = psutil.Process()
-    peak_mem = 0
-    result = {
-        "peak_mem": peak_mem,
-    }
+def measure_peak_memory(interval_sec: float = 0.005) -> Generator[Dict[str, int], None, None]:
+    initial_bytes = process_memory_bytes()
+    peak_bytes = initial_bytes
+    result = {"peak_mem": 0}
     stop_event = threading.Event()
 
-    initial_mem = _memory_tree(proc_main)
-
-    def _measure():
-        nonlocal peak_mem
+    def measure() -> None:
+        nonlocal peak_bytes
         while not stop_event.is_set():
-            mem = _memory_tree(proc_main)
-            peak_mem = max(peak_mem, mem)
-            stop_event.wait(interval)
+            peak_bytes = max(peak_bytes, process_memory_bytes())
+            stop_event.wait(interval_sec)
 
-    t = threading.Thread(target=_measure)
-    t.start()
+    thread = threading.Thread(target=measure)
+    thread.start()
 
     try:
         yield result
     finally:
         stop_event.set()
-        t.join()
-
-    result["peak_mem"] = (peak_mem - initial_mem)
+        thread.join()
+        result["peak_mem"] = peak_bytes - initial_bytes
 
 
 __all__ = [
     "Metric",
     "Metrics",
     "measure_peak_memory",
+    "process_memory_bytes",
 ]
